@@ -62,6 +62,12 @@ ENV_DEFAULTS = {
     "store_discovery_cache_hours": float(os.environ.get("STORE_DISCOVERY_CACHE_HOURS", "24")),
 }
 PROFILE_DIR = os.environ.get("PLAYWRIGHT_PROFILE_DIR", "/data/browser-profile")
+
+# While idle, relaunch the browser once it has been up this long. A Chrome
+# left open on homedepot.com for days grew one renderer to ~5 GB (2026-12-22,
+# starved the whole Proxmox node), so nothing may stay up unbounded between
+# scans. 0 disables.
+BROWSER_IDLE_RECYCLE_MINUTES = int(os.environ.get("BROWSER_IDLE_RECYCLE_MINUTES", "60"))
 TRIGGER_PORT = int(os.environ.get("TRIGGER_PORT", "8090"))
 
 
@@ -517,8 +523,10 @@ def main() -> None:
     with sync_playwright() as playwright:
         browser_ctx = _launch_browser_ctx(playwright)
         logger.info("Persistent browser context ready (profile: %s)", PROFILE_DIR)
+        browser_started_at = time.monotonic()
 
         def recycle_browser_ctx(old_ctx):
+            nonlocal browser_started_at
             # Bounds the Patchright driver's per-request memory growth
             # (confirmed live 2026-08-31/09-01, roughly linear with total
             # request count, root cause still unresolved -- GitHub issue
@@ -527,12 +535,14 @@ def main() -> None:
             # freely: this retailer doesn't require a logged-in session
             # (see adapter.py's authenticate()), so there's no session
             # state a fresh context would lose.
-            logger.info("Recycling browser context (new store) to bound per-scan memory growth")
+            logger.info("Recycling browser context to bound memory growth")
             try:
                 old_ctx.close()
             except Exception:
                 logger.exception("Error closing old browser context (continuing anyway)")
-            return _launch_browser_ctx(playwright)
+            new_ctx = _launch_browser_ctx(playwright)
+            browser_started_at = time.monotonic()
+            return new_ctx
 
         while True:
             if _refresh_queue:
@@ -570,6 +580,11 @@ def main() -> None:
                 # /scan). Idle and poll for the next trigger.
                 with _status_lock:
                     _status["state"] = "idle"
+                if (
+                    BROWSER_IDLE_RECYCLE_MINUTES > 0
+                    and time.monotonic() - browser_started_at > BROWSER_IDLE_RECYCLE_MINUTES * 60
+                ):
+                    browser_ctx = recycle_browser_ctx(browser_ctx)
                 time.sleep(5)
 
 

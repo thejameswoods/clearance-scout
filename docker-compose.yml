@@ -20,6 +20,14 @@ services:
       context: .
       dockerfile: scanner/Dockerfile
     restart: unless-stopped
+    # PID 1 here is a shell script, which never reaps orphaned Chrome
+    # children: hundreds of zombies piled up. tini reaps them.
+    init: true
+    # Hard cap with no swap: a leaking browser gets OOM-killed and restarted
+    # inside its own container instead of swapping out the whole host
+    # (2026-12-22: one renderer reached 5 GB and put pve1 at 64% IO wait).
+    mem_limit: 4g
+    memswap_limit: 4g
     depends_on:
       db:
         condition: service_healthy
